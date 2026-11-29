@@ -412,7 +412,7 @@ def jump_signal(event):
     return None
 
 
-def latest_operating_guidance_cut(records):
+def latest_operating_guidance_revision(records):
     forecasts = defaultdict(list)
     for row in sorted(records, key=lambda item: (item.get("DiscDate", ""), item.get("DiscTime", ""), item.get("DiscNo", ""))):
         for end_field, forecast_field in (("CurFYEn", "FOP"), ("NxtFYEn", "NxFOP")):
@@ -420,12 +420,19 @@ def latest_operating_guidance_cut(records):
             value = number(row.get(forecast_field))
             if end and value is not None:
                 history = forecasts[end]
-                if not history or history[-1] != value:
-                    history.append(value)
+                if not history or history[-1][0] != value:
+                    history.append((value, row.get("DiscDate")))
     if not forecasts:
         return None
     latest = forecasts[max(forecasts)]
-    return len(latest) >= 2 and latest[-1] < latest[-2]
+    if len(latest) < 2:
+        return "unchanged", None
+    return ("down" if latest[-1][0] < latest[-2][0] else "up"), latest[-1][1]
+
+
+def latest_operating_guidance_cut(records):
+    revision = latest_operating_guidance_revision(records)
+    return None if revision is None else revision[0] == "down"
 
 
 def run_current_signals(api_key, limit, universe_mode, output_path):
@@ -435,13 +442,18 @@ def run_current_signals(api_key, limit, universe_mode, output_path):
     failures = 0
     latest = None
     guidance_cuts = {}
+    guidance_raises = {}
+    today = pd.Timestamp.now(tz="Asia/Tokyo").normalize().tz_localize(None)
     for index, item in enumerate(universe, start=1):
         try:
             records = client.get_all("fins/summary", {"code": item["code"]})
             events.extend(build_progress_events(records))
-            cut = latest_operating_guidance_cut(records)
-            if cut is not None:
-                guidance_cuts[item["ticker"]] = cut
+            revision = latest_operating_guidance_revision(records)
+            if revision is not None:
+                direction, date = revision
+                guidance_cuts[item["ticker"]] = direction == "down"
+                if direction == "up" and date and 0 <= (today - pd.Timestamp(date)).days <= 45:
+                    guidance_raises[item["ticker"]] = True
             dates = [row.get("DiscDate") for row in records if row.get("DiscDate")]
             if dates:
                 latest = max([latest] + dates) if latest else max(dates)
@@ -473,7 +485,6 @@ def run_current_signals(api_key, limit, universe_mode, output_path):
         except ModuleNotFoundError:
             from backtest_current_ranking_timing import fetch_jquants_price_frame
         market = fetch_jquants_price_frame(client, "1306")
-        today = pd.Timestamp.now(tz="Asia/Tokyo").normalize().tz_localize(None)
         if market is not None and 0 <= (today - market.index[-1]).days <= 3:
             for code, event in recent.items():
                 disclosure = pd.Timestamp(event["disclosure_date"])
@@ -496,6 +507,7 @@ def run_current_signals(api_key, limit, universe_mode, output_path):
                 "signals": signals,
                 "opportunities": opportunities,
                 "guidance_cuts": guidance_cuts,
+                "guidance_raises": guidance_raises,
             },
             ensure_ascii=False,
             indent=2,

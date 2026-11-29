@@ -1314,6 +1314,8 @@ def two_bagger_confirmation_values(row):
 
     stage = f"{quarters}Q確認済み" if quarters else "会社予想段階"
     facts = []
+    if row.get("Operating Guidance Raise"):
+        facts.append("営業利益予想を上方修正")
     if progress is not None and quarters:
         facts.append(f"{quarters}Q進捗{progress:.1f}%")
     if pace is not None:
@@ -1539,6 +1541,10 @@ def build_current_rankings(rankings, jump_signals=None):
             row["Action"] = "買い候補 大化け優先"
         row.update(two_bagger_confirmation_values(row))
         row.update(buy_timing_values(row))
+        row["Guidance Ranking Bonus"] = 8 if (
+            row.get("Operating Guidance Raise") and not blocks
+            and row["Buy Timing Status"] in {"3Q先回り", "会社予想先回り", "業績確認済み"}
+        ) else 0
         current_rankings.append(row)
     current_rankings.sort(
         key=lambda row: (
@@ -1549,7 +1555,7 @@ def build_current_rankings(rankings, jump_signals=None):
             else 1,
             row.get("Buy Timing Priority", 0) or 0,
             row.get("Jump Ranking Priority", 0) or 0,
-            row.get("Buy Timing Score", -999) or 0,
+            (row.get("Buy Timing Score", -999) or 0) + row.get("Guidance Ranking Bonus", 0),
             row.get("Two Bagger Confirmation Score", -999) or 0,
             row.get("Expected Upside Score", 0) or 0,
             row.get("Composite Score", row.get("Score", 0)) or 0,
@@ -2585,12 +2591,16 @@ def main():
     rankings = merge_rankings(existing_report, fetched_rankings, now_utc, now_jst)
     jump_signals = load_private_jump_signals(args.private_jump_signals)
     guidance_cuts = load_private_guidance_cuts(args.private_jump_signals)
+    guidance_raises = load_private_signal_payload(args.private_jump_signals).get("guidance_raises") or {}
     prior_cuts = {row["Ticker"] for row in existing_report.get("rankings", [])
                   if row.get("Ticker") and row.get("Operating Guidance Cut")}
     outdated_forecasts = []
     for item in rankings:
         ticker = item.get("Ticker")
         item["Operating Guidance Cut"] = guidance_cuts.get(ticker, ticker in prior_cuts)
+        item["Operating Guidance Raise"] = (
+            guidance_raises.get(ticker) is True and not item["Operating Guidance Cut"]
+        )
         if item.get("Forecast Status") == "ok" and item.get("Forecast Table Schema") != 2:
             item["Forecast Status"] = "unavailable"
             outdated_forecasts.append(item)

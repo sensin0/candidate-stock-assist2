@@ -1,6 +1,6 @@
 import unittest
 
-from scripts.jquants_private_progress_backtest import build_progress_events, current_signal_counts, latest_operating_guidance_cut, pace_bucket, summarize
+from scripts.jquants_private_progress_backtest import build_progress_events, current_signal_counts, latest_operating_guidance_cut, latest_operating_guidance_revision, pace_bucket, summarize
 
 
 class JQuantsProgressBacktestTests(unittest.TestCase):
@@ -14,6 +14,17 @@ class JQuantsProgressBacktestTests(unittest.TestCase):
         self.assertFalse(latest_operating_guidance_cut(records + [
             dict(DiscDate="2027-02-01", CurFYEn="2027-03-31", FOP=750),
         ]))
+
+    def test_revision_does_not_compare_different_fiscal_years_or_refresh_on_repeat(self):
+        records = [
+            dict(DiscDate="2026-05-08", NxtFYEn="2027-03-31", NxFOP=900),
+            dict(DiscDate="2026-11-06", CurFYEn="2027-03-31", FOP=1000),
+            dict(DiscDate="2027-02-01", CurFYEn="2027-03-31", FOP=1000),
+        ]
+        self.assertEqual(latest_operating_guidance_revision(records), ("up", "2026-11-06"))
+        self.assertEqual(latest_operating_guidance_revision(records + [
+            dict(DiscDate="2027-05-01", NxtFYEn="2028-03-31", NxFOP=1200),
+        ]), ("unchanged", None))
 
     def test_annual_next_forecast_is_carried_into_following_quarter(self):
         rows = [
