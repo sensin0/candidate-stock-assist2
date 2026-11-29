@@ -17,6 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 try:
+    from scripts.forecast_pbr_study import forecast_events, monthly_pbr_band, simulate_band, summarize_band
     from scripts.earnings_opportunity import confirmation_day, disclosed_bps, earnings_eligible, pbr_reclaim_day
     from scripts.jquants_private_progress_backtest import (
         HORIZONS,
@@ -31,6 +32,7 @@ try:
     )
     from scripts.weekly_cloud_ranker import CURRENT_TARGET_SECTORS, buy_timing_values, two_bagger_confirmation_values
 except ModuleNotFoundError:
+    from forecast_pbr_study import forecast_events, monthly_pbr_band, simulate_band, summarize_band
     from earnings_opportunity import confirmation_day, disclosed_bps, earnings_eligible, pbr_reclaim_day
     from jquants_private_progress_backtest import (
         HORIZONS,
@@ -77,6 +79,7 @@ def fetch_jquants_price_frame(client, code):
                     "close": close,
                     "raw_close": number(record.get("C")),
                     "factor": number(record.get("AdjFactor")),
+                    "volume": number(record.get("Vo")),
                     "high": high if high is not None else close,
                     "low": low if low is not None else close,
                 }
@@ -576,16 +579,64 @@ def summarize_entry_timing(rows):
     return results
 
 
+def forecast_pbr_results(records, prices, benchmark, code):
+    annual, revisions = forecast_events(records, number)
+    revision_trades = []
+    for date, direction in revisions:
+        trade = attach_performance({"code": code, "disclosure_date": date}, prices, benchmark, "next_day")
+        if trade:
+            revision_trades.append({**trade, "direction": direction})
+    bps = disclosed_bps(records)
+    dates = sorted({pd.Timestamp(row["DiscDate"]) for row in records if row.get("DiscDate")})
+    bands = []
+    for date_text, growth, turned in annual:
+        date = pd.Timestamp(date_text)
+        band = monthly_pbr_band(prices, bps, date)
+        next_disclosure = next((other for other in dates if other > date), None)
+        bands.append({
+            "date": date_text, "growth": growth, "turned": turned, "code": code, "band_available": band is not None,
+            "outcomes": {(method, horizon): simulate_band(
+                prices, benchmark.index, date, band, method == "reclaim", horizon, next_disclosure
+            ) for method in ("touch", "reclaim") for horizon in (126, 252)} if band else {},
+        })
+    return revision_trades, bands
+
+
+def summarize_forecast_pbr(revisions, bands):
+    result = {}
+    for key, early in (("earlier", True), ("later", False)):
+        rows = [row for row in bands if (row["date"] < "2024-01-01") == early]
+        groups = {"all": rows, "non_growth": [r for r in rows if r["growth"] <= 0],
+                  "sales_turnaround": [r for r in rows if r["turned"]],
+                  "sales_growth_10pct": [r for r in rows if r["growth"] >= .10 - 1e-9]}
+        result[key] = {
+            "operating_guidance": {
+                direction: summarize([row for row in revisions if row["direction"] == direction
+                                      and (row["disclosure_date"] < "2024-01-01") == early])
+                for direction in ("up", "down")
+            },
+            "pbr_bands": {
+                group: {"forecast_events": len(group_rows), "companies": len({r["code"] for r in group_rows}),
+                        "with_band": sum(r["band_available"] for r in group_rows),
+                        **{f"{method}_{horizon}": summarize_band([r["outcomes"].get((method, horizon)) for r in group_rows])
+                           for method in ("touch", "reclaim") for horizon in (126, 252)}}
+                for group, group_rows in groups.items()
+            },
+        }
+    return result
+
+
 def evaluate_company(api_key, item, benchmark):
     client = JQuantsClient(api_key)
     records = client.get_all("fins/summary", {"code": item["code"]})
     events = build_point_in_time_events(records)
     dates = [event["disclosure_date"] for event in events if event.get("disclosure_date")]
     if not dates:
-        return {"rows": [], "research_rows": [], "monthly_forecasts": [], "opportunities": [], "entry_checks": [], "candidate_events": 0, "pullback_eligible": 0, "dates": []}
+        return {"rows": [], "research_rows": [], "monthly_forecasts": [], "opportunities": [], "entry_checks": [], "revision_trades": [], "pbr_bands": [], "candidate_events": 0, "pullback_eligible": 0, "dates": []}
     prices = fetch_jquants_price_frame(client, item["code"])
     if prices is None:
         raise RuntimeError("price history unavailable")
+    revision_trades, pbr_bands = forecast_pbr_results(records, prices, benchmark, item["code"])
     rows = []
     research_rows = []
     monthly_forecasts = []
@@ -646,6 +697,8 @@ def evaluate_company(api_key, item, benchmark):
         "monthly_forecasts": monthly_forecasts,
         "opportunities": opportunities,
         "entry_checks": entry_checks,
+        "revision_trades": revision_trades,
+        "pbr_bands": pbr_bands,
         "candidate_events": candidate_events,
         "pullback_eligible": pullback_eligible,
         "dates": dates,
@@ -663,6 +716,10 @@ def run(api_key, limit, universe_mode, workers=3):
     monthly_forecasts = []
     opportunities = []
     entry_checks = []
+    revision_trades = []
+    pbr_bands = []
+    sector_revision_trades = []
+    sector_pbr_bands = []
     candidate_events = 0
     pullback_eligible = 0
     failures = 0
@@ -683,6 +740,11 @@ def run(api_key, limit, universe_mode, workers=3):
                 monthly_forecasts.extend(result["monthly_forecasts"])
                 opportunities.extend(result["opportunities"])
                 entry_checks.extend(result["entry_checks"])
+                revision_trades.extend(result["revision_trades"])
+                pbr_bands.extend(result["pbr_bands"])
+                if futures[future].get("target_sector", True):
+                    sector_revision_trades.extend(result["revision_trades"])
+                    sector_pbr_bands.extend(result["pbr_bands"])
                 candidate_events += result["candidate_events"]
                 pullback_eligible += result["pullback_eligible"]
                 dates = result["dates"]
@@ -769,6 +831,8 @@ def run(api_key, limit, universe_mode, workers=3):
             "later": summarize([row for row in opportunities if row["disclosure_date"] >= "2024-01-01"]),
         },
         "entry_price_validation": summarize_entry_timing(entry_checks),
+        "forecast_pbr_study": summarize_forecast_pbr(revision_trades, pbr_bands),
+        "forecast_pbr_study_target_sectors": summarize_forecast_pbr(sector_revision_trades, sector_pbr_bands),
         "entry_price_validation_target_sectors": summarize_entry_timing(
             [row for row in entry_checks if row["target_sector"]]
         ),
