@@ -2,10 +2,24 @@ import unittest
 
 import pandas as pd
 
-from scripts.forecast_pbr_study import forecast_events, monthly_pbr_band, simulate_band, summarize_band
+from scripts.forecast_pbr_study import disclosed_ttm_eps, forecast_events, monthly_pbr_band, simulate_band, summarize_band
 
 
 class ForecastPbrStudyTests(unittest.TestCase):
+    def test_trailing_eps_uses_cumulative_profit_without_looking_ahead(self):
+        base = dict(ShOutFY=100, TrShFY=10)
+        records = [
+            dict(base, DiscDate="2024-11-01", CurFYEn="2025-03-31", CurPerType="2Q", NP=90),
+            dict(base, DiscDate="2025-05-01", CurFYEn="2025-03-31", CurPerType="FY", NP=180),
+            dict(base, DiscDate="2025-11-01", CurFYEn="2026-03-31", CurPerType="2Q", NP=-180),
+            dict(base, DiscDate="2026-05-01", CurFYEn="2026-03-31", CurPerType="FY", NP=270),
+        ]
+        eps = disclosed_ttm_eps(records, lambda x: x)
+        self.assertTrue(pd.isna(eps.loc["2024-11-01"]))
+        self.assertEqual(eps.loc["2025-05-01"], 2)
+        self.assertEqual(eps.loc["2025-11-01"], -1)
+        self.assertEqual(eps.loc["2026-05-01"], 3)
+
     def test_sales_turnaround_and_same_fiscal_revision_are_separate(self):
         records = [
             dict(DiscDate="2024-05-01", CurPerType="FY", CurFYEn="2024-03-31", Sales=100),

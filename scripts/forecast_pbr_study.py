@@ -45,22 +45,54 @@ def forecast_events(records, number):
                                           if len(values) == 1]
 
 
-def monthly_pbr_band(prices, bps, date):
+def disclosed_ttm_eps(records, number):
+    """Approximate trailing EPS with cumulative profit and disclosed period-end shares."""
+    periods = {}
+    values = {}
+    order = {"1Q": 1, "2Q": 2, "3Q": 3, "FY": 4}
+    for row in sorted(records, key=lambda r: (r.get("DiscDate") or "", r.get("DiscTime") or "", r.get("DiscNo") or "")):
+        day, end, kind = row.get("DiscDate"), row.get("CurFYEn"), row.get("CurPerType")
+        profit = number(row.get("NP"))
+        if not day or not end or kind not in order or profit is None:
+            continue
+        issued, treasury = number(row.get("ShOutFY")), number(row.get("TrShFY"))
+        shares = issued - treasury if issued is not None and treasury is not None and issued > treasury >= 0 else None
+        periods[(pd.Timestamp(end), kind)] = (profit, shares)
+        fiscal, period = max(periods, key=lambda key: (key[0], order[key[1]]))
+        ytd, shares = periods[(fiscal, period)]
+        ttm = ytd if period == "FY" else None
+        if period != "FY":
+            previous = fiscal - pd.DateOffset(years=1)
+            if fiscal.is_month_end:
+                previous += pd.offsets.MonthEnd(0)
+            prior_year = periods.get((previous, "FY"))
+            prior_ytd = periods.get((previous, period))
+            if prior_year is not None and prior_ytd is not None:
+                ttm = prior_year[0] + ytd - prior_ytd[0]
+        values[pd.Timestamp(day)] = ttm / shares if shares is not None and ttm is not None else float("nan")
+    return pd.Series(values, dtype=float).sort_index()
+
+
+def monthly_valuation_band(prices, fundamental, date):
     start_month = date.to_period("M")
     history = prices.loc[prices.index < start_month.start_time]
     history = history.loc[history.index >= (start_month - 36).start_time]
-    if bps.empty or history.empty or not history["factor"].eq(1).all():
+    if fundamental.empty or history.empty or not history["factor"].eq(1).all():
         return None
     month_end = history.groupby(history.index.to_period("M")).tail(1)["raw_close"]
-    available = bps.loc[bps.index <= date]
+    available = fundamental.loc[fundamental.index <= date]
     if available.empty or not available.iloc[-1] > 0 or (date - available.index[-1]).days > 400:
         return None
-    anchors = bps.loc[bps.index < date]
-    known = anchors.reindex(anchors.index.union(month_end.index)).sort_index().ffill().reindex(month_end.index)
+    anchors = fundamental.loc[fundamental.index < date]
+    known = anchors.reindex(month_end.index, method="ffill")
     ratios = (month_end.where(month_end > 0) / known.where(known > 0)).dropna()
     if len(ratios) < 24:
         return None
     return tuple(float(ratios.quantile(q) * available.iloc[-1]) for q in (0.10, 0.90))
+
+
+def monthly_pbr_band(prices, bps, date):
+    return monthly_valuation_band(prices, bps, date)
 
 
 def simulate_band(prices, sessions, date, band, reclaim=False, horizon=252, next_disclosure=None):

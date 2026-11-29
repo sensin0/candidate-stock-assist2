@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 try:
-    from scripts.forecast_pbr_study import forecast_events, monthly_pbr_band, simulate_band, summarize_band
+    from scripts.forecast_pbr_study import disclosed_ttm_eps, forecast_events, monthly_pbr_band, monthly_valuation_band, simulate_band, summarize_band
     from scripts.earnings_opportunity import confirmation_day, disclosed_bps, earnings_eligible, pbr_reclaim_day
     from scripts.jquants_private_progress_backtest import (
         HORIZONS,
@@ -32,7 +32,7 @@ try:
     )
     from scripts.weekly_cloud_ranker import CURRENT_TARGET_SECTORS, buy_timing_values, two_bagger_confirmation_values
 except ModuleNotFoundError:
-    from forecast_pbr_study import forecast_events, monthly_pbr_band, simulate_band, summarize_band
+    from forecast_pbr_study import disclosed_ttm_eps, forecast_events, monthly_pbr_band, monthly_valuation_band, simulate_band, summarize_band
     from earnings_opportunity import confirmation_day, disclosed_bps, earnings_eligible, pbr_reclaim_day
     from jquants_private_progress_backtest import (
         HORIZONS,
@@ -587,19 +587,54 @@ def forecast_pbr_results(records, prices, benchmark, code):
         if trade:
             revision_trades.append({**trade, "direction": direction})
     bps = disclosed_bps(records)
+    eps = disclosed_ttm_eps(records, number)
     dates = sorted({pd.Timestamp(row["DiscDate"]) for row in records if row.get("DiscDate")})
     bands = []
     for date_text, growth, turned in annual:
         date = pd.Timestamp(date_text)
         band = monthly_pbr_band(prices, bps, date)
+        per_band = monthly_valuation_band(prices, eps, date)
+        latest_eps = eps.loc[:date]
         next_disclosure = next((other for other in dates if other > date), None)
         bands.append({
             "date": date_text, "growth": growth, "turned": turned, "code": code, "band_available": band is not None,
+            "per_available": per_band is not None,
+            "nonpositive_eps": not latest_eps.empty and latest_eps.iloc[-1] <= 0,
+            "pbr_width": (band[1] / band[0] - 1) * 100 if band and band[0] > 0 else None,
+            "per_width": (per_band[1] / per_band[0] - 1) * 100 if per_band and per_band[0] > 0 else None,
+            "per_outcomes": {(method, horizon): simulate_band(
+                prices, benchmark.index, date, per_band, method == "reclaim", horizon, next_disclosure
+            ) for method in ("touch", "reclaim") for horizon in (126, 252)} if per_band and band else {},
             "outcomes": {(method, horizon): simulate_band(
                 prices, benchmark.index, date, band, method == "reclaim", horizon, next_disclosure
             ) for method in ("touch", "reclaim") for horizon in (126, 252)} if band else {},
         })
     return revision_trades, bands
+
+
+def matched_valuation_comparison(rows):
+    paired = [r for r in rows if r["band_available"] and r["per_available"]]
+    result = {
+        "with_per_band": sum(r["per_available"] for r in rows),
+        "with_nonpositive_eps": sum(r["nonpositive_eps"] for r in rows),
+        "both_bands": len(paired),
+        "median_pbr_band_width_pct": median([r["pbr_width"] for r in paired if r["pbr_width"] is not None]),
+        "median_per_band_width_pct": median([r["per_width"] for r in paired if r["per_width"] is not None]),
+    }
+    for method in ("touch", "reclaim"):
+        for horizon in (126, 252):
+            key = (method, horizon)
+            outcomes = [(r["outcomes"].get(key), r["per_outcomes"].get(key)) for r in paired]
+            outcomes = [(pbr, per) for pbr, per in outcomes if pbr is not None and per is not None]
+            differences = [per["return_pct"] - pbr["return_pct"] for pbr, per in outcomes
+                           if pbr["return_pct"] is not None and per["return_pct"] is not None]
+            result[f"{method}_{horizon}"] = {
+                "pbr": summarize_band([pbr for pbr, _ in outcomes]),
+                "per": summarize_band([per for _, per in outcomes]),
+                "paired_realized_return_count": len(differences),
+                "median_per_minus_pbr_pct_points": median(differences),
+            }
+    return result
 
 
 def summarize_forecast_pbr(revisions, bands):
@@ -618,6 +653,7 @@ def summarize_forecast_pbr(revisions, bands):
             "pbr_bands": {
                 group: {"forecast_events": len(group_rows), "companies": len({r["code"] for r in group_rows}),
                         "with_band": sum(r["band_available"] for r in group_rows),
+                        "pbr_vs_per": matched_valuation_comparison(group_rows),
                         **{f"{method}_{horizon}": summarize_band([r["outcomes"].get((method, horizon)) for r in group_rows])
                            for method in ("touch", "reclaim") for horizon in (126, 252)}}
                 for group, group_rows in groups.items()
