@@ -35,3 +35,41 @@ def confirmation_day(event, prices, market_sessions):
     if latest_close < max(pre_close, first_close):
         return None
     return after[-1]
+
+
+def disclosed_bps(records):
+    values = {}
+    for row in sorted(records, key=lambda r: (r.get("DiscDate", ""), r.get("DiscTime", ""), r.get("DiscNo", ""))):
+        if row.get("DiscDate") and row.get("BPS") not in (None, ""):
+            values[pd.Timestamp(row["DiscDate"])] = pd.to_numeric(row["BPS"], errors="coerce")
+    return pd.Series(values, dtype=float).sort_index()
+
+
+def pbr_reclaim_day(event, prices, bps, later_disclosures, market_sessions):
+    """Freeze the past PBR band before the announcement; stop at a new disclosure."""
+    day = pd.Timestamp(event["disclosure_date"])
+    trail = prices.loc[prices.index < day].tail(252)
+    if len(trail) < 252 or bps.empty or not {"raw_close", "factor"} <= set(prices):
+        return False, None
+    anchors = bps.loc[bps.index < day]
+    if not (anchors > 0).any() or not trail["factor"].eq(1).all():
+        return False, None
+    known = anchors.reindex(anchors.index.union(trail.index)).ffill().reindex(trail.index)
+    ratios = (trail["raw_close"] / known.where(known > 0)).dropna()
+    available = bps.loc[bps.index <= day]
+    if len(ratios) < 126 or available.empty or not available.iloc[-1] > 0:
+        return False, None
+    floor = ratios.quantile(0.20) * available.iloc[-1]
+    touched = False
+    following = market_sessions[market_sessions > day][:20]
+    for date, bar in prices.reindex(following).iterrows():
+        if (later_disclosures is not None and date >= later_disclosures) or bar["factor"] != 1:
+            break
+        close = bar["raw_close"]
+        if pd.isna(close) or close <= 0:
+            break
+        if close <= floor:
+            touched = True
+        elif touched and close <= floor * 1.05:
+            return True, date
+    return True, None

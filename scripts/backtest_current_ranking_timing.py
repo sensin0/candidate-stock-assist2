@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 try:
-    from scripts.earnings_opportunity import confirmation_day
+    from scripts.earnings_opportunity import confirmation_day, disclosed_bps, earnings_eligible, pbr_reclaim_day
     from scripts.jquants_private_progress_backtest import (
         HORIZONS,
         JQuantsClient,
@@ -31,7 +31,7 @@ try:
     )
     from scripts.weekly_cloud_ranker import CURRENT_TARGET_SECTORS, buy_timing_values, two_bagger_confirmation_values
 except ModuleNotFoundError:
-    from earnings_opportunity import confirmation_day
+    from earnings_opportunity import confirmation_day, disclosed_bps, earnings_eligible, pbr_reclaim_day
     from jquants_private_progress_backtest import (
         HORIZONS,
         JQuantsClient,
@@ -75,6 +75,8 @@ def fetch_jquants_price_frame(client, code):
                 {
                     "date": pd.Timestamp(date),
                     "close": close,
+                    "raw_close": number(record.get("C")),
+                    "factor": number(record.get("AdjFactor")),
                     "high": high if high is not None else close,
                     "low": low if low is not None else close,
                 }
@@ -534,13 +536,53 @@ def monthly_forecast_rank_comparison(rows, top=3, split="2024-01"):
     return output
 
 
+def entry_timing_outcomes(prices, sessions, disclosure, confirmed, reclaim):
+    row = {"disclosure": disclosure}
+    after = sessions[sessions > disclosure]
+    if len(after) < 63 or after[62] not in prices.index:
+        return row
+    for label, signal in (("earnings_only", disclosure), ("five_day", confirmed), ("pbr_reclaim", reclaim)):
+        if signal is None:
+            row[label] = (0.0, None)
+            continue
+        following = after[after > signal][:6]
+        if len(following) != 6 or not following.isin(prices.index).all():
+            continue
+        buy = prices.at[following[0], "close"]
+        early_low = prices.loc[following[1:], "low"].min()
+        row[label] = ((prices.at[after[62], "close"] / buy - 1) * 100,
+                      (early_low / buy - 1) * 100)
+    return row
+
+
+def summarize_entry_timing(rows):
+    results = {}
+    labels = ("earnings_only", "five_day", "pbr_reclaim")
+    for label, early in (("earlier", True), ("later", False)):
+        period = [r for r in rows if (r["disclosure"] < pd.Timestamp("2024-01-01")) == early]
+        comparable = [r for r in period if all(key in r for key in labels)]
+        result = {"pbr_data_eligible_events": len(period), "comparable_events": len(comparable)}
+        for key in labels:
+            values = [r[key] for r in comparable]
+            filled = [drawdown for _, drawdown in values if drawdown is not None]
+            result[key] = {
+                "entries": len(filled),
+                "entry_rate_pct": round(100 * len(filled) / len(values), 1) if values else None,
+                "mean_63_session_return_including_cash": round(sum(ret for ret, _ in values) / len(values), 1) if values else None,
+                "median_first_5_session_low_pct": median(filled),
+                "first_5_session_loss_5pct_rate": round(100 * sum(x <= -5 for x in filled) / len(filled), 1) if filled else None,
+            }
+        results[label] = result
+    return results
+
+
 def evaluate_company(api_key, item, benchmark):
     client = JQuantsClient(api_key)
     records = client.get_all("fins/summary", {"code": item["code"]})
     events = build_point_in_time_events(records)
     dates = [event["disclosure_date"] for event in events if event.get("disclosure_date")]
     if not dates:
-        return {"rows": [], "research_rows": [], "monthly_forecasts": [], "opportunities": [], "candidate_events": 0, "pullback_eligible": 0, "dates": []}
+        return {"rows": [], "research_rows": [], "monthly_forecasts": [], "opportunities": [], "entry_checks": [], "candidate_events": 0, "pullback_eligible": 0, "dates": []}
     prices = fetch_jquants_price_frame(client, item["code"])
     if prices is None:
         raise RuntimeError("price history unavailable")
@@ -548,9 +590,21 @@ def evaluate_company(api_key, item, benchmark):
     research_rows = []
     monthly_forecasts = []
     opportunities = []
+    entry_checks = []
+    bps = disclosed_bps(records)
+    disclosure_days = sorted({pd.Timestamp(row["DiscDate"]) for row in records if row.get("DiscDate")})
+    seen_disclosures = set()
     seen_opportunities = set()
     for event in build_progress_events(records):
         confirmed = confirmation_day(event, prices, benchmark.index)
+        disclosure = pd.Timestamp(event["disclosure_date"])
+        if earnings_eligible(event) and disclosure not in seen_disclosures:
+            seen_disclosures.add(disclosure)
+            later = next((day for day in disclosure_days if day > disclosure), None)
+            usable, reclaim = pbr_reclaim_day(event, prices, bps, later, benchmark.index)
+            if usable:
+                outcome = entry_timing_outcomes(prices, benchmark.index, disclosure, confirmed, reclaim)
+                entry_checks.append({**outcome, "target_sector": item.get("target_sector", True)})
         if confirmed is None or confirmed in seen_opportunities:
             continue
         seen_opportunities.add(confirmed)
@@ -591,6 +645,7 @@ def evaluate_company(api_key, item, benchmark):
         "research_rows": research_rows,
         "monthly_forecasts": monthly_forecasts,
         "opportunities": opportunities,
+        "entry_checks": entry_checks,
         "candidate_events": candidate_events,
         "pullback_eligible": pullback_eligible,
         "dates": dates,
@@ -607,6 +662,7 @@ def run(api_key, limit, universe_mode, workers=3):
     research_rows = []
     monthly_forecasts = []
     opportunities = []
+    entry_checks = []
     candidate_events = 0
     pullback_eligible = 0
     failures = 0
@@ -626,6 +682,7 @@ def run(api_key, limit, universe_mode, workers=3):
                 research_rows.extend(result["research_rows"])
                 monthly_forecasts.extend(result["monthly_forecasts"])
                 opportunities.extend(result["opportunities"])
+                entry_checks.extend(result["entry_checks"])
                 candidate_events += result["candidate_events"]
                 pullback_eligible += result["pullback_eligible"]
                 dates = result["dates"]
@@ -711,6 +768,10 @@ def run(api_key, limit, universe_mode, workers=3):
             "earlier": summarize([row for row in opportunities if row["disclosure_date"] < "2024-01-01"]),
             "later": summarize([row for row in opportunities if row["disclosure_date"] >= "2024-01-01"]),
         },
+        "entry_price_validation": summarize_entry_timing(entry_checks),
+        "entry_price_validation_target_sectors": summarize_entry_timing(
+            [row for row in entry_checks if row["target_sector"]]
+        ),
         "monthly_forecast_rank_comparison": {
             "top_3": monthly_forecast_rank_comparison(monthly_forecasts),
             "top_1": monthly_forecast_rank_comparison(monthly_forecasts, top=1),
