@@ -17,6 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 try:
+    from scripts.earnings_opportunity import confirmation_day
     from scripts.jquants_private_progress_backtest import (
         HORIZONS,
         JQuantsClient,
@@ -30,6 +31,7 @@ try:
     )
     from scripts.weekly_cloud_ranker import CURRENT_TARGET_SECTORS, buy_timing_values, two_bagger_confirmation_values
 except ModuleNotFoundError:
+    from earnings_opportunity import confirmation_day
     from jquants_private_progress_backtest import (
         HORIZONS,
         JQuantsClient,
@@ -538,13 +540,23 @@ def evaluate_company(api_key, item, benchmark):
     events = build_point_in_time_events(records)
     dates = [event["disclosure_date"] for event in events if event.get("disclosure_date")]
     if not dates:
-        return {"rows": [], "research_rows": [], "monthly_forecasts": [], "candidate_events": 0, "pullback_eligible": 0, "dates": []}
+        return {"rows": [], "research_rows": [], "monthly_forecasts": [], "opportunities": [], "candidate_events": 0, "pullback_eligible": 0, "dates": []}
     prices = fetch_jquants_price_frame(client, item["code"])
     if prices is None:
         raise RuntimeError("price history unavailable")
     rows = []
     research_rows = []
     monthly_forecasts = []
+    opportunities = []
+    seen_opportunities = set()
+    for event in build_progress_events(records):
+        confirmed = confirmation_day(event, prices, benchmark.index)
+        if confirmed is None or confirmed in seen_opportunities:
+            continue
+        seen_opportunities.add(confirmed)
+        trade = attach_performance({**event, "disclosure_date": confirmed.date().isoformat()}, prices, benchmark, "next_day")
+        if trade:
+            opportunities.append(trade)
     candidate_events = 0
     pullback_eligible = 0
     for event in events:
@@ -578,6 +590,7 @@ def evaluate_company(api_key, item, benchmark):
         "rows": rows,
         "research_rows": research_rows,
         "monthly_forecasts": monthly_forecasts,
+        "opportunities": opportunities,
         "candidate_events": candidate_events,
         "pullback_eligible": pullback_eligible,
         "dates": dates,
@@ -593,6 +606,7 @@ def run(api_key, limit, universe_mode, workers=3):
     all_rows = []
     research_rows = []
     monthly_forecasts = []
+    opportunities = []
     candidate_events = 0
     pullback_eligible = 0
     failures = 0
@@ -611,6 +625,7 @@ def run(api_key, limit, universe_mode, workers=3):
                 all_rows.extend(result["rows"])
                 research_rows.extend(result["research_rows"])
                 monthly_forecasts.extend(result["monthly_forecasts"])
+                opportunities.extend(result["opportunities"])
                 candidate_events += result["candidate_events"]
                 pullback_eligible += result["pullback_eligible"]
                 dates = result["dates"]
@@ -692,6 +707,10 @@ def run(api_key, limit, universe_mode, workers=3):
         "alternative_pattern_validation": validate_patterns(research_rows),
         "sales_filter_comparison": sales_filter_comparison(all_rows),
         "annual_turnaround_comparison": annual_turnaround_comparison(research_rows),
+        "experimental_opportunity": {
+            "earlier": summarize([row for row in opportunities if row["disclosure_date"] < "2024-01-01"]),
+            "later": summarize([row for row in opportunities if row["disclosure_date"] >= "2024-01-01"]),
+        },
         "monthly_forecast_rank_comparison": {
             "top_3": monthly_forecast_rank_comparison(monthly_forecasts),
             "top_1": monthly_forecast_rank_comparison(monthly_forecasts, top=1),

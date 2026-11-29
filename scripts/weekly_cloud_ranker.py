@@ -2345,7 +2345,7 @@ def build_state(rankings, now_utc, existing_state=None, refresh_cursor=None, uni
         },
     }
     if isinstance(existing_state, dict):
-        for key in ("refresh_cursor", "universe_count"):
+        for key in ("refresh_cursor", "universe_count", "sent_earnings_opportunities"):
             if key in existing_state:
                 state[key] = existing_state[key]
     if refresh_cursor is not None:
@@ -2458,6 +2458,25 @@ def send_discord(message, webhook_url):
     for chunk in chunks:
         response = requests.post(webhook_url, json={"content": chunk}, timeout=20)
         response.raise_for_status()
+
+
+def send_experimental_opportunities(path, now_jst, state, webhook_url):
+    from hashlib import sha256
+
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if payload.get("methodology") != "private-jquants-jump-v1":
+        return
+    sent = state.setdefault("sent_earnings_opportunities", [])
+    for ticker, day in (payload.get("opportunities") or {}).items():
+        age = days_since(day, now_jst)
+        if age is None or not 0 <= age <= 3:
+            continue
+        token = sha256(f"{ticker}:{day}".encode()).hexdigest()
+        if token in sent:
+            continue
+        send_discord(f"【検証中・監視候補】{ticker}\n決算と発表後の株価の確認条件に一致。買い推奨ではありません。\n{dashboard_url()}", webhook_url)
+        sent.append(token)
+    del sent[:-250]
 
 
 def main():
@@ -2622,6 +2641,15 @@ def main():
     save_signal_snapshot(args.history_file, report)
 
     if args.update_state:
+        if (args.mode == "refresh" and args.private_jump_signals
+            and os.getenv("EXPERIMENTAL_OPPORTUNITY_ALERTS") == "true"
+            and os.getenv("DISCORD_WEBHOOK_URL")):
+            try:
+                send_experimental_opportunities(
+                    args.private_jump_signals, now_jst, state, os.environ["DISCORD_WEBHOOK_URL"]
+                )
+            except (OSError, ValueError, requests.RequestException):
+                print("Experimental opportunity notification could not be delivered.")
         save_state(
             args.state_file,
             build_state(

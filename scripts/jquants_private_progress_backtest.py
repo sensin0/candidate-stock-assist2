@@ -22,8 +22,10 @@ import yfinance as yf
 
 try:
     from scripts.weekly_cloud_ranker import CURRENT_TARGET_SECTORS
+    from scripts.earnings_opportunity import confirmation_day, earnings_eligible
 except ModuleNotFoundError:
     from weekly_cloud_ranker import CURRENT_TARGET_SECTORS
+    from earnings_opportunity import confirmation_day, earnings_eligible
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +57,7 @@ def build_progress_events(records, min_seasonal_history=2):
     prior_quarter_operating = defaultdict(list)
     latest_annual_operating = {}
     annual_operating_history = defaultdict(list)
+    prior_results = {}
     events = []
 
     for row in ordered:
@@ -80,6 +83,14 @@ def build_progress_events(records, min_seasonal_history=2):
 
         quarter = QUARTERS.get(row.get("CurPerType"))
         operating = number(row.get("OP"))
+        sales = number(row.get("Sales"))
+        period_end = row.get("CurFYEn")
+        prior_result = None
+        if quarter and period_end and operating is not None and sales is not None:
+            fiscal_end = pd.Timestamp(period_end)
+            previous_end = fiscal_end - pd.DateOffset(years=1)
+            prior_result = prior_results.get((code, quarter, previous_end))
+            prior_results[(code, quarter, fiscal_end)] = (sales, operating)
         if row.get("CurPerType") == "FY" and operating is not None:
             latest_annual_operating[code] = operating
             annual_operating_history[code].append(operating)
@@ -105,7 +116,6 @@ def build_progress_events(records, min_seasonal_history=2):
         if quarter_history and quarter_history[-1] not in (None, 0):
             yoy_operating_growth = operating / abs(quarter_history[-1]) - (1 if quarter_history[-1] > 0 else 0)
 
-        sales = number(row.get("Sales"))
         sales_forecast = sales_forecasts.get(current_key)
         sales_progress = None if sales is None or not sales_forecast or sales_forecast <= 0 else sales / sales_forecast
         sales_history = prior_sales_progress[history_key]
@@ -135,6 +145,9 @@ def build_progress_events(records, min_seasonal_history=2):
                 "sales_progress": sales_progress,
                 "sales_seasonal_pace": sales_seasonal_pace,
                 "sales_revision_pct": sales_revision_pct,
+                "opportunity_sales_growth": None if not prior_result or prior_result[0] <= 0 else sales / prior_result[0] - 1,
+                "opportunity_operating_growth": None if not prior_result or operating <= 0 else operating - prior_result[1],
+                "opportunity_net_income": number(row.get("NP")),
             }
         )
         history.append(progress)
@@ -433,12 +446,35 @@ def run_current_signals(api_key, limit, universe_mode, output_path):
     if private_root not in output.parents:
         raise ValueError("Derived signal output must stay under .local")
     output.parent.mkdir(parents=True, exist_ok=True)
+    opportunities = {}
+    try:
+        try:
+            from scripts.backtest_current_ranking_timing import fetch_jquants_price_frame
+        except ModuleNotFoundError:
+            from backtest_current_ranking_timing import fetch_jquants_price_frame
+        market = fetch_jquants_price_frame(client, "1306")
+        today = pd.Timestamp.now(tz="Asia/Tokyo").normalize().tz_localize(None)
+        if market is not None and 0 <= (today - market.index[-1]).days <= 3:
+            for code, event in recent.items():
+                disclosure = pd.Timestamp(event["disclosure_date"])
+                sessions = market.index[market.index > disclosure]
+                if len(sessions) != 5 or not earnings_eligible(event):
+                    continue
+                try:
+                    prices = fetch_jquants_price_frame(client, code)
+                except requests.RequestException:
+                    continue
+                if prices is not None and confirmation_day(event, prices, market.index) == market.index[-1]:
+                    opportunities[f"{code}.T"] = market.index[-1].date().isoformat()
+    except requests.RequestException:
+        print("Opportunity check skipped: benchmark unavailable")
     output.write_text(
         json.dumps(
             {
                 "generated_at": latest,
                 "methodology": "private-jquants-jump-v1",
                 "signals": signals,
+                "opportunities": opportunities,
             },
             ensure_ascii=False,
             indent=2,
@@ -451,6 +487,7 @@ def run_current_signals(api_key, limit, universe_mode, output_path):
         "failed_companies": failures,
         "recent_quarterly_companies": len(recent),
         "signal_companies": len(signals),
+        "experimental_opportunity_count": len(opportunities),
         "tier_counts": dict(tier_counts),
     }
 
