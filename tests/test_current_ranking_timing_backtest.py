@@ -4,9 +4,23 @@ import pandas as pd
 
 from scripts.backtest_current_ranking_timing import fetch_jquants_price_frame, price_features, score_event, validate_patterns
 from scripts.backtest_current_ranking_timing import monthly_forecast_rank_comparison, sales_filter_comparison
+from scripts.backtest_current_ranking_timing import annual_turnaround_comparison
 
 
 class CurrentRankingTimingBacktestTests(unittest.TestCase):
+    def test_annual_turnaround_requires_a_loss_and_does_not_count_later_revisions(self):
+        base = dict(code="1234", quarter=0, fiscal_end="2024-03-31", disclosure_date="2024-05-10",
+                    current_operating=-10, next_operating=5, revenue_growth=None)
+        result = annual_turnaround_comparison([
+            dict(base, disclosure_date="2024-05-20", revenue_growth=10),
+            base, dict(base, code="1235", current_operating=0), dict(base, code="1236", quarter=2),
+            dict(base, code="1237", revenue_growth=0),
+        ])["later"]
+        self.assertEqual(result["all_turnarounds"]["events"], 2)
+        self.assertEqual(result["sales_unknown"]["events"], 1)
+        self.assertEqual(result["sales_flat_or_down"]["events"], 1)
+        self.assertEqual(result["sales_up"]["events"], 0)
+
     def test_monthly_ranking_filters_before_looking_at_returns(self):
         base = dict(disclosure_date="2024-05-01", timing_status="会社予想先回り",
                     timing_priority=95, confirmation_score=0, current_operating=10, next_operating=15)

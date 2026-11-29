@@ -127,6 +127,7 @@ def build_point_in_time_events(records):
                         "code": code,
                         "disclosure_date": row.get("DiscDate"),
                         "disclosure_order": (row.get("DiscTime", ""), row.get("DiscNo", "")),
+                        "fiscal_end": row.get("CurFYEn"),
                         "stage": "company_forecast",
                         "quarter": 0,
                         "current_operating": operating,
@@ -445,6 +446,30 @@ def sales_filter_comparison(rows, split_date="2024-01-01"):
     return output
 
 
+def annual_turnaround_comparison(rows, split_date="2024-01-01"):
+    first_by_period = {}
+    for row in rows:
+        if row.get("quarter") != 0:
+            continue
+        key = (row["code"], row.get("fiscal_end") or row["disclosure_date"])
+        order = (row["disclosure_date"], row.get("disclosure_order", ()))
+        if key not in first_by_period or order < first_by_period[key][0]:
+            first_by_period[key] = (order, row)
+    output = {}
+    for label, earlier in (("earlier", True), ("later", False)):
+        pool = [row for _, row in first_by_period.values()
+                if (row["disclosure_date"] < split_date) == earlier
+                and row["current_operating"] < 0 < row["next_operating"]]
+        output[label] = {
+            "all_turnarounds": summarize(pool),
+            "sales_up": summarize([row for row in pool if (row.get("revenue_growth") or 0) > 0]),
+            "sales_flat_or_down": summarize([row for row in pool if row.get("revenue_growth") is not None
+                                             and row["revenue_growth"] <= 0]),
+            "sales_unknown": summarize([row for row in pool if row.get("revenue_growth") is None]),
+        }
+    return output
+
+
 def monthly_forecast_rank_comparison(rows, top=3, split="2024-01"):
     months = defaultdict(dict)
     for row in rows:
@@ -666,6 +691,7 @@ def run(api_key, limit, universe_mode, workers=3):
         "monthly_top5_rank_bands": monthly_rank_bands(next_day),
         "alternative_pattern_validation": validate_patterns(research_rows),
         "sales_filter_comparison": sales_filter_comparison(all_rows),
+        "annual_turnaround_comparison": annual_turnaround_comparison(research_rows),
         "monthly_forecast_rank_comparison": {
             "top_3": monthly_forecast_rank_comparison(monthly_forecasts),
             "top_1": monthly_forecast_rank_comparison(monthly_forecasts, top=1),
