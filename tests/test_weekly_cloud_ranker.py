@@ -209,15 +209,18 @@ class DecisionScoreTests(unittest.TestCase):
     def test_parse_company_forecast_table(self):
         table = pd.DataFrame(
             [
-                ["forecast", 25000, None, None, -900, None, -800, None, -800],
-                ["actual", 23598, None, None, -309, None, -201, None, -339],
-            ]
+                ["2027年3月期（会社予想）", 2960000, 70000, None, 48000, None, 10000, None, None],
+                ["2026年3月期", 2896536, 75517, None, 78908, None, 10015, None, None],
+            ],
+            columns=["期", "売上高 （百万円）", "営業利益 （百万円）", "営業利益率",
+                     "経常利益 （百万円）", "経常利益率", "純利益 （百万円）", "会計方式", "発表日"],
         )
         result = parse_company_forecast_tables([table])
-        self.assertEqual(result["Forecast Operating Income"], -900)
-        self.assertEqual(result["Previous Annual Operating Income"], -309)
-        self.assertEqual(result["Next Fiscal Operating Income"], -900)
-        self.assertEqual(result["Current Fiscal Operating Income"], -309)
+        self.assertEqual(result["Forecast Operating Income"], 70000)
+        self.assertEqual(result["Previous Annual Operating Income"], 75517)
+        self.assertEqual(result["Forecast Pretax Income"], 48000)
+        self.assertEqual(result["Forecast Net Income"], 10000)
+        self.assertIsNone(parse_company_forecast_tables([table.drop(columns=["営業利益 （百万円）"])]))
 
     def test_priority_rankings_are_added_to_daily_refresh(self):
         rows = [

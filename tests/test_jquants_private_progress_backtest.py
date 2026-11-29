@@ -1,9 +1,20 @@
 import unittest
 
-from scripts.jquants_private_progress_backtest import build_progress_events, current_signal_counts, pace_bucket, summarize
+from scripts.jquants_private_progress_backtest import build_progress_events, current_signal_counts, latest_operating_guidance_cut, pace_bucket, summarize
 
 
 class JQuantsProgressBacktestTests(unittest.TestCase):
+    def test_repeated_forecast_does_not_clear_latest_guidance_cut(self):
+        records = [
+            dict(DiscDate="2026-05-08", NxtFYEn="2027-03-31", NxFOP=900),
+            dict(DiscDate="2026-11-06", CurFYEn="2027-03-31", FOP=700),
+            dict(DiscDate="2026-12-01", CurFYEn="2027-03-31", FOP=700),
+        ]
+        self.assertTrue(latest_operating_guidance_cut(records))
+        self.assertFalse(latest_operating_guidance_cut(records + [
+            dict(DiscDate="2027-02-01", CurFYEn="2027-03-31", FOP=750),
+        ]))
+
     def test_annual_next_forecast_is_carried_into_following_quarter(self):
         rows = [
             {

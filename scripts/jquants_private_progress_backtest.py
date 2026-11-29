@@ -412,16 +412,36 @@ def jump_signal(event):
     return None
 
 
+def latest_operating_guidance_cut(records):
+    forecasts = defaultdict(list)
+    for row in sorted(records, key=lambda item: (item.get("DiscDate", ""), item.get("DiscTime", ""), item.get("DiscNo", ""))):
+        for end_field, forecast_field in (("CurFYEn", "FOP"), ("NxtFYEn", "NxFOP")):
+            end = row.get(end_field)
+            value = number(row.get(forecast_field))
+            if end and value is not None:
+                history = forecasts[end]
+                if not history or history[-1] != value:
+                    history.append(value)
+    if not forecasts:
+        return None
+    latest = forecasts[max(forecasts)]
+    return len(latest) >= 2 and latest[-1] < latest[-2]
+
+
 def run_current_signals(api_key, limit, universe_mode, output_path):
     client = JQuantsClient(api_key)
     universe = load_universe(limit, universe_mode)
     events = []
     failures = 0
     latest = None
+    guidance_cuts = {}
     for index, item in enumerate(universe, start=1):
         try:
             records = client.get_all("fins/summary", {"code": item["code"]})
             events.extend(build_progress_events(records))
+            cut = latest_operating_guidance_cut(records)
+            if cut is not None:
+                guidance_cuts[item["ticker"]] = cut
             dates = [row.get("DiscDate") for row in records if row.get("DiscDate")]
             if dates:
                 latest = max([latest] + dates) if latest else max(dates)
@@ -475,6 +495,7 @@ def run_current_signals(api_key, limit, universe_mode, output_path):
                 "methodology": "private-jquants-jump-v1",
                 "signals": signals,
                 "opportunities": opportunities,
+                "guidance_cuts": guidance_cuts,
             },
             ensure_ascii=False,
             indent=2,

@@ -309,6 +309,7 @@
         ["current", "仕込み候補"],
         ["early_watch", "先回り監視"],
         ["confirmed", "確認済み"],
+        ["guidance_cut", "下方修正"],
         ["exhausted", "上昇一巡"],
         ["validated_a", "検証A"],
         ["profitable_growth", "黒字成長"],
@@ -358,6 +359,7 @@
         }
         if (state.tab === "early_watch") return current.filter((item) => ["先回り監視", "データ確認待ち"].includes(item["Buy Timing Status"]));
         if (state.tab === "confirmed") return current.filter((item) => item["Buy Timing Status"] === "業績確認済み");
+        if (state.tab === "guidance_cut") return state.report.guidance_cut_rankings || [];
         if (state.tab === "exhausted") return current.filter((item) => item["Buy Timing Status"] === "上昇一巡");
         return state.report.strategy_rankings?.[state.tab] || [];
       };
@@ -511,7 +513,7 @@
               <td>#${item.Rank}</td>
               <td><strong>${item.Ticker}</strong><br>${item.Name || "-"}</td>
               <td><strong>${item["Buy Timing Grade"] || "-"}</strong><br>${item["Buy Timing Score"] ?? "-"}点</td>
-              <td>${item["Buy Timing Evaluation"] || ""}<br>${item["Two Bagger Evaluation"] || "-"}<br>${item["Next Confirmation"] || ""}</td>
+              <td>${item["Operating Guidance Cut"] ? "<strong>営業利益予想を下方修正・買い見送り</strong><br>" : ""}${item["Buy Timing Evaluation"] || ""}<br>${item["Two Bagger Evaluation"] || "-"}<br>${item["Next Confirmation"] || ""}</td>
               <td><strong>${item["Expected Upside Score"] ?? "-"}</strong></td>
               <td>${item["Strategy Score"] ?? item["Composite Score"] ?? "-"}</td>
               <td>${item["Safety Score"] ?? "-"}</td>

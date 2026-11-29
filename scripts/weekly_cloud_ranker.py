@@ -203,6 +203,8 @@ def historical_growth_pattern(latest_net, previous_net, annual_revenue_growth, p
 
 
 def forecast_risk(item):
+    if item.get("Operating Guidance Cut"):
+        return ["営業利益予想を下方修正"], ["同じ事業年度の前回会社予想を下回るため買い保留"]
     status = item.get("Forecast Status")
     forecast_operating = clean_number(first_known(item.get("Next Fiscal Operating Income"), item.get("Forecast Operating Income")))
     previous_operating = clean_number(first_known(item.get("Current Fiscal Operating Income"), item.get("Previous Annual Operating Income")))
@@ -590,23 +592,30 @@ def parse_company_forecast_tables(tables):
     if not tables:
         return None
     table = tables[0]
-    if table.shape[0] < 2 or table.shape[1] < 9:
+    if table.shape[0] < 2:
+        return None
+    columns = {str(col).split()[0]: col for col in table.columns if str(col).split()}
+    if "営業利益" not in columns or "売上高" not in columns:
         return None
     forecast = table.iloc[0]
     previous = table.iloc[1]
+    if "会社予想" not in str(forecast.iloc[0]) or "会社予想" in str(previous.iloc[0]):
+        return None
+    def value(row, label):
+        return clean_number(row.get(columns.get(label)))
     return {
         "Next Fiscal Label": str(forecast.iloc[0]),
         "Current Fiscal Label": str(previous.iloc[0]),
-        "Next Fiscal Operating Income": clean_number(forecast.iloc[4]),
-        "Current Fiscal Operating Income": clean_number(previous.iloc[4]),
-        "Forecast Revenue": clean_number(forecast.iloc[1]),
-        "Forecast Operating Income": clean_number(forecast.iloc[4]),
-        "Forecast Pretax Income": clean_number(forecast.iloc[6]),
-        "Forecast Net Income": clean_number(forecast.iloc[8]),
-        "Previous Annual Revenue": clean_number(previous.iloc[1]),
-        "Previous Annual Operating Income": clean_number(previous.iloc[4]),
-        "Previous Annual Pretax Income": clean_number(previous.iloc[6]),
-        "Previous Annual Net Income": clean_number(previous.iloc[8]),
+        "Next Fiscal Operating Income": value(forecast, "営業利益"),
+        "Current Fiscal Operating Income": value(previous, "営業利益"),
+        "Forecast Revenue": value(forecast, "売上高"),
+        "Forecast Operating Income": value(forecast, "営業利益"),
+        "Forecast Pretax Income": value(forecast, "経常利益"),
+        "Forecast Net Income": value(forecast, "純利益"),
+        "Previous Annual Revenue": value(previous, "売上高"),
+        "Previous Annual Operating Income": value(previous, "営業利益"),
+        "Previous Annual Pretax Income": value(previous, "経常利益"),
+        "Previous Annual Net Income": value(previous, "純利益"),
     }
 
 
@@ -621,6 +630,7 @@ def fetch_company_forecast(ticker, checked_at_jst):
         return {
             "Ticker": ticker,
             "Forecast Status": "ok",
+            "Forecast Table Schema": 2,
             "Forecast Source": url,
             "Forecast Checked At JST": checked_at_jst,
             **values,
@@ -1183,7 +1193,7 @@ def local_current_version_score(item):
     return round(score, 1), action, notes, blocks, status, exit_plan, decision
 
 
-def load_private_jump_signals(path):
+def load_private_signal_payload(path):
     if not path:
         return {}
     signal_path = Path(path)
@@ -1195,6 +1205,16 @@ def load_private_jump_signals(path):
         return {}
     if payload.get("methodology") != "private-jquants-jump-v1":
         return {}
+    return payload
+
+
+def load_private_guidance_cuts(path):
+    return {ticker: cut for ticker, cut in (load_private_signal_payload(path).get("guidance_cuts") or {}).items()
+            if isinstance(cut, bool)}
+
+
+def load_private_jump_signals(path):
+    payload = load_private_signal_payload(path)
     allowed_tiers = {"大化け優先", "大化け監視", "安全寄り2倍候補"}
     signals = {}
     for ticker, signal in (payload.get("signals") or {}).items():
@@ -2468,6 +2488,8 @@ def send_experimental_opportunities(path, now_jst, state, webhook_url):
         return
     sent = state.setdefault("sent_earnings_opportunities", [])
     for ticker, day in (payload.get("opportunities") or {}).items():
+        if (payload.get("guidance_cuts") or {}).get(ticker) is not False:
+            continue
         age = days_since(day, now_jst)
         if age is None or not 0 <= age <= 3:
             continue
@@ -2562,7 +2584,16 @@ def main():
 
     rankings = merge_rankings(existing_report, fetched_rankings, now_utc, now_jst)
     jump_signals = load_private_jump_signals(args.private_jump_signals)
+    guidance_cuts = load_private_guidance_cuts(args.private_jump_signals)
+    prior_cuts = {row["Ticker"] for row in existing_report.get("rankings", [])
+                  if row.get("Ticker") and row.get("Operating Guidance Cut")}
+    outdated_forecasts = []
     for item in rankings:
+        ticker = item.get("Ticker")
+        item["Operating Guidance Cut"] = guidance_cuts.get(ticker, ticker in prior_cuts)
+        if item.get("Forecast Status") == "ok" and item.get("Forecast Table Schema") != 2:
+            item["Forecast Status"] = "unavailable"
+            outdated_forecasts.append(item)
         days = days_since(item.get("Latest Quarter Period"), now_jst)
         item["Days Since Latest Quarter"] = days
         item["Recent Earnings Data"] = days is not None and 0 <= days <= args.earnings_window_days
@@ -2571,6 +2602,7 @@ def main():
     for _ in range(2):
         preliminary_strategies = build_strategy_rankings(rankings)
         forecast_candidates = list(preliminary_rankings[:50])
+        forecast_candidates.extend(outdated_forecasts)
         forecast_candidates.extend(operating_dip_candidates(rankings, limit=100))
         for rows_for_strategy in preliminary_strategies.values():
             forecast_candidates.extend(rows_for_strategy[:10])
@@ -2625,6 +2657,7 @@ def main():
         },
         "rankings": rankings,
         "current_rankings": current_rankings,
+        "guidance_cut_rankings": [row for row in preliminary_rankings if row.get("Operating Guidance Cut")],
         "strategy_rankings": strategy_rankings,
         "strategy_competition": strategy_competition,
         "earnings_updates": earnings_updates,
