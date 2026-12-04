@@ -3,7 +3,7 @@ name: Ranking Change Notify
 on:
   workflow_dispatch: {}
   schedule:
-    # Daily 05:40 JST. Refreshes ranking data and notifies Discord only when the current-version top 5 changes.
+    # Daily 05:40 JST. Always refresh rankings; Discord is opt-in.
     - cron: "40 20 * * *"
     # Saturday 07:10 JST. Sends a Discord check-in every other week.
     - cron: "10 22 * * 5"
@@ -38,7 +38,7 @@ jobs:
 
       - name: Refresh latest ranking data
         env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_URL: ${{ vars.DISCORD_NOTIFICATIONS_ENABLED == 'true' && secrets.DISCORD_WEBHOOK_URL || '' }}
           DASHBOARD_URL: ${{ vars.DASHBOARD_URL }}
           EXPERIMENTAL_OPPORTUNITY_ALERTS: ${{ vars.EXPERIMENTAL_OPPORTUNITY_ALERTS }}
         run: python scripts/weekly_cloud_ranker.py --mode refresh --output weekly_ranking_report.json --top 10 --earnings-window-days 120 --state-file .github/ranking-state.json --update-state --workers 2 --chunk-size 450 --notify-new-top 5 --private-jump-signals .local/jquants/jump_signals.json
@@ -58,7 +58,7 @@ jobs:
           path: weekly_ranking_report.json
 
   biweekly-ranking-check:
-    if: github.event.schedule == '10 22 * * 5'
+    if: github.event.schedule == '10 22 * * 5' && vars.DISCORD_NOTIFICATIONS_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
